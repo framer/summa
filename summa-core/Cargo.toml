@@ -12,6 +12,11 @@ name = "summa_core"
 path = "src/lib.rs"
 doc = true
 
+[[bin]]
+name = "cli"
+path = "src/bin/cli.rs"
+required-features = ["fs"]
+
 [features]
 fs = ["tantivy/mmap", "tokio/fs"]
 external-request = ["hyper", "hyper-tls", "openssl", "openssl-src", "openssl-sys"]
@@ -62,3 +67,4 @@ tokio = { workspace = true, default-features = false, features = ["macros", "sig
 tracing = { workspace = true }
 xmlparser = "0.13"
 chrono = "0.4.39"
+clap = { workspace = true, features = ["derive"] }

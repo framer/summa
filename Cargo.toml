@@ -11,7 +11,7 @@ anyhow = "1.0"
 async-broadcast = "0.7"
 async-trait = "0.1"
 base64 = "0.22"
-clap = { version = "4.0", features = ["cargo"] }
+clap = { version = "4.0", features = ["cargo", "derive"] }
 config = "0.14.0"
 derive_builder = "0.20.0"
 fasteval2 = { version = "2.1.1", features = ["unsafe-vars"] }
