@@ -13,7 +13,7 @@ use crate::errors::SummaServerResult;
 #[derive(Builder, Clone, Debug, Serialize, Deserialize)]
 #[builder(default, build_fn(error = "BuilderError"))]
 pub struct Config {
-    /// Base path for storing new indices and setting dependent components on initalization
+    /// Base path for storing new indices and setting dependent components on initialization
     #[builder(setter(custom))]
     pub data_path: PathBuf,
     /// Enable debugging logs to `stdout`
