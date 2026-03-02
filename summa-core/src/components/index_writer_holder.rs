@@ -185,7 +185,14 @@ impl IndexWriterImpl {
     }
     pub fn rollback(&mut self) -> SummaResult<()> {
         match self {
-            IndexWriterImpl::SameThread(_) => unimplemented!(),
+            IndexWriterImpl::SameThread(writer) => {
+                writer.pending_deletes.lock().expect("poisoned").clear();
+                let index = writer.index.clone();
+                let writer_heap_size_bytes = writer.writer_heap_size_bytes;
+                let writer = writer.index_writer.get_mut().expect("poisoned");
+                *writer = SingleSegmentIndexWriter::new(index, writer_heap_size_bytes)?;
+                Ok(())
+            }
             IndexWriterImpl::Threaded(writer) => {
                 info!(action = "rollback_files");
                 let opstamp = writer.rollback()?;
