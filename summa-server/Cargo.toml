@@ -54,6 +54,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 summa-core = { version = "0.25.1", path = "../summa-core", features = ["external-request", "fs", "tokio-rt"] }
+summa-indexer = { version = "0.25.1", path = "../summa-indexer", features = ["fs"] }
 summa-proto = { workspace = true, features = ["grpc"] }
 tantivy = { workspace = true }
 thiserror = { workspace = true }

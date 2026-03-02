@@ -17,6 +17,7 @@ use summa_core::directories::DefaultExternalRequestGenerator;
 use summa_core::proto_traits::Wrapper;
 use summa_core::utils::sync::{Handler, OwningHandler};
 use summa_core::validators;
+use summa_indexer::Indexer;
 use summa_proto::proto;
 use tantivy::index::SegmentId;
 use tantivy::store::ZstdCompressor;
@@ -28,7 +29,7 @@ use tracing::{debug, error, info, info_span, instrument, warn, Instrument};
 #[derive(Clone)]
 pub struct Index {
     server_config: Arc<dyn ConfigProxy<crate::configs::server::Config>>,
-    index_registry: IndexRegistry,
+    indexer: Indexer,
     consumer_manager: Arc<RwLock<ConsumerManager>>,
     should_terminate: Arc<AtomicBool>,
     autocommit_thread: Arc<RwLock<Option<ThreadHandler<SummaServerResult<()>>>>>,
@@ -59,11 +60,11 @@ impl From<DeleteIndexResult> for proto::DeleteIndexResponse {
 /// The main entry point for managing Summa indices
 impl Index {
     pub fn index_registry(&self) -> &IndexRegistry {
-        &self.index_registry
+        &self.indexer.index_registry
     }
 
     pub async fn get_index_holder(&self, index_alias: &str) -> SummaServerResult<Handler<IndexHolder>> {
-        Ok(self.index_registry.get_index_holder(index_alias).await?)
+        Ok(self.indexer.index_registry.get_index_holder(index_alias).await?)
     }
 
     /// Returns `ConsumerManager`
@@ -82,15 +83,16 @@ impl Index {
     }
 
     /// Creates new `IndexService` with `ConfigHolder`
-    pub fn new(server_config_holder: &Arc<dyn ConfigProxy<crate::configs::server::Config>>) -> SummaServerResult<Index> {
+    pub async fn new(server_config_holder: &Arc<dyn ConfigProxy<crate::configs::server::Config>>) -> SummaServerResult<Index> {
         let core_config_holder = Arc::new(PartialProxy::new(
             server_config_holder,
             |server_config| &server_config.core,
             |server_config| &mut server_config.core,
         )) as Arc<dyn ConfigProxy<_>>;
+        let data_path = server_config_holder.read().await.get().data_path.clone();
         Ok(Index {
             server_config: server_config_holder.clone(),
-            index_registry: IndexRegistry::new(&core_config_holder),
+            indexer: Indexer::new(core_config_holder, data_path),
             consumer_manager: Arc::default(),
             should_terminate: Arc::default(),
             autocommit_thread: Arc::default(),
@@ -142,10 +144,10 @@ impl Index {
             index_holders.insert(index_name, OwningHandler::new(index_holder));
         }
         info!(action = "setting_index_holders", indices = ?index_holders.keys().collect::<Vec<_>>());
-        *self.index_registry.index_holders().write().await = index_holders;
+        *self.indexer.index_registry.index_holders().write().await = index_holders;
 
         for (consumer_name, consumer_config) in self.server_config.read().await.get().consumers.iter() {
-            let index_holder = self.index_registry.get_index_holder(&consumer_config.index_name).await?;
+            let index_holder = self.indexer.index_registry.get_index_holder(&consumer_config.index_name).await?;
             let prepared_consumption = PreparedConsumption::from_config(consumer_name, consumer_config)?;
             debug!(action = "acquiring_consumer_manager_for_write");
             self.consumer_manager.write().await.start_consuming(&index_holder, prepared_consumption).await?;
@@ -201,7 +203,7 @@ impl Index {
         let query_parser_config = index_engine_config.query_parser_config.as_ref().cloned().unwrap_or_default();
         let index_name = index_name.to_string();
         Ok(self
-            .index_registry
+            .indexer.index_registry
             .add(
                 tokio::task::spawn_blocking(move || {
                     IndexHolder::create_holder(&core_config, index, &index_name, index_engine_config_holder, merge_policy, query_parser_config)
@@ -214,7 +216,7 @@ impl Index {
     /// Create consumer and insert it into the consumer registry. Add it to the `IndexHolder` afterwards.
     #[instrument(skip_all, fields(index_name = ?attach_index_request.index_name))]
     pub async fn attach_index(&self, attach_index_request: proto::AttachIndexRequest) -> SummaServerResult<Handler<IndexHolder>> {
-        let index_path = self.server_config.read().await.get().get_path_for_index_data(&attach_index_request.index_name);
+        let index_path = self.indexer.data_path.join(&attach_index_request.index_name);
         let query_parser_config = attach_index_request.query_parser_config;
         let (index, index_engine_config) = match attach_index_request.index_engine {
             None | Some(proto::attach_index_request::IndexEngine::File(proto::AttachFileEngineRequest {})) => {
@@ -311,7 +313,7 @@ impl Index {
             .index_attributes(index_attributes);
         let (index, index_engine_config) = match create_index_request.index_engine {
             None | Some(proto::create_index_request::IndexEngine::File(proto::CreateFileEngineRequest {})) => {
-                let index_path = self.server_config.read().await.get().get_path_for_index_data(&create_index_request.index_name);
+                let index_path = self.indexer.data_path.join(&create_index_request.index_name);
                 let index = IndexHolder::create_file_index(&index_path, index_builder).await?;
                 let index_engine_config = proto::IndexEngineConfig {
                     config: Some(proto::index_engine_config::Config::File(proto::FileEngineConfig {
@@ -346,7 +348,7 @@ impl Index {
         let aliases = server_config.get().core.get_index_aliases_for_index(&delete_index_request.index_name);
         debug!(action = "acquiring_index_holders_for_write");
         match (
-            self.index_registry
+            self.indexer.index_registry
                 .index_holders()
                 .write()
                 .await
@@ -386,7 +388,7 @@ impl Index {
     /// Create consumer and insert it into the consumer registry. Add it to the `IndexHolder` afterwards.
     #[instrument(skip_all, fields(consumer_name = ?create_consumer_request.consumer_name))]
     pub async fn create_consumer(&self, create_consumer_request: proto::CreateConsumerRequest) -> SummaServerResult<String> {
-        let index_holder = self.index_registry.get_index_holder(&create_consumer_request.index_name).await?;
+        let index_holder = self.indexer.index_registry.get_index_holder(&create_consumer_request.index_name).await?;
         let consumer_config = crate::configs::consumer::Config::new(
             &create_consumer_request.index_name,
             &create_consumer_request.bootstrap_servers,
@@ -434,7 +436,7 @@ impl Index {
         if !force {
             debug!(action = "acquiring_consumer_manager_for_write");
             self.consumer_manager.write().await.stop().await?;
-            for index_holder in self.index_registry.index_holders_cloned().await.values() {
+            for index_holder in self.indexer.index_registry.index_holders_cloned().await.values() {
                 self.commit(index_holder, false).await?;
             }
         }
@@ -536,7 +538,7 @@ impl Index {
                         tokio::select! {
                             _ = tick_task.tick() => {
                                 info!(action = "autocommit_thread_tick");
-                                let index_holders = index_service.index_registry.index_holders_cloned().await;
+                                let index_holders = index_service.indexer.index_registry.index_holders_cloned().await;
                                 for index_holder in index_holders.into_values() {
                                     let result = index_service.try_commit_and_restart_consumption(&index_holder).await;
                                     if let Err(error) = result {
@@ -580,7 +582,7 @@ impl Index {
                         tokio::select! {
                             _ = tick_task.tick() => {
                                 info!(action = "service_thread_tick");
-                                let index_holders = index_service.index_registry.index_holders_cloned().await;
+                                let index_holders = index_service.indexer.index_registry.index_holders_cloned().await;
                                 for index_holder in index_holders.into_values() {
                                     index_holder.clear_collector_cache()
                                 }
@@ -645,7 +647,7 @@ impl Index {
 
     /// Search documents
     pub async fn search(&self, search_request: proto::SearchRequest) -> SummaServerResult<Vec<proto::CollectorOutput>> {
-        let index_holder = self.index_registry.get_index_holder(&search_request.index_alias).await?;
+        let index_holder = self.indexer.index_registry.get_index_holder(&search_request.index_alias).await?;
         let query = search_request
             .query
             .and_then(|query| query.query)
@@ -660,12 +662,12 @@ impl Index {
                 search_request.store_cache,
             )
             .await?;
-        Ok(self.index_registry.finalize_extraction(collector_outputs).await?)
+        Ok(self.indexer.index_registry.finalize_extraction(collector_outputs).await?)
     }
 
     /// Search documents
     pub async fn constrained_search(&self, mut search_request: proto::SearchRequest) -> SummaServerResult<Vec<proto::CollectorOutput>> {
-        let index_holder = self.index_registry.get_index_holder(&search_request.index_alias).await?;
+        let index_holder = self.indexer.index_registry.get_index_holder(&search_request.index_alias).await?;
         let query = search_request
             .query
             .and_then(|query| query.query)
@@ -704,7 +706,7 @@ impl Index {
                 Some(true),
             )
             .await?;
-        Ok(self.index_registry.finalize_extraction(collector_outputs).await?)
+        Ok(self.indexer.index_registry.finalize_extraction(collector_outputs).await?)
     }
 
     /// Merge several segments into a single one
@@ -774,7 +776,7 @@ pub(crate) mod tests {
     use crate::logging;
 
     pub async fn create_test_index_service(data_path: &Path) -> Index {
-        Index::new(&create_test_server_config_holder(&data_path)).unwrap()
+        Index::new(&create_test_server_config_holder(&data_path)).await.unwrap()
     }
 
     pub async fn create_test_index_holder(
@@ -799,7 +801,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_same_name_index() -> SummaServerResult<()> {
         logging::tests::initialize_default_once();
-        let index_service = Index::new(&(Arc::new(DirectProxy::default()) as Arc<dyn ConfigProxy<_>>))?;
+        let index_service = Index::new(&(Arc::new(DirectProxy::default()) as Arc<dyn ConfigProxy<_>>)).await?;
         assert!(index_service
             .create_index(proto::CreateIndexRequest {
                 index_name: "test_index".to_owned(),
@@ -837,7 +839,7 @@ pub(crate) mod tests {
 
         let server_config_holder = create_test_server_config_holder(&data_path);
 
-        let index_service = Index::new(&server_config_holder)?;
+        let index_service = Index::new(&server_config_holder).await?;
         index_service
             .create_index(proto::CreateIndexRequest {
                 index_name: "test_index".to_owned(),

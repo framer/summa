@@ -103,7 +103,7 @@ impl Server {
 
         let mut futures: Vec<Box<dyn Future<Output = SummaServerResult<()>> + Send>> = vec![];
 
-        let index_service = Index::new(&self.server_config_holder)?;
+        let index_service = Index::new(&self.server_config_holder).await?;
         futures.push(Box::new(index_service.prepare_serving_future(terminator.clone()).await?));
 
         #[cfg(feature = "metrics")]
