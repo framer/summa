@@ -1,19 +1,23 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Datelike};
+use tantivy_common::BitSet;
 use rand::RngCore;
 use summa_proto::proto;
-use tantivy::index::SegmentId;
+use tantivy::directory::TerminatingWrite;
+use tantivy::fastfield::write_alive_bitset;
+use tantivy::index::{SegmentComponent, SegmentId, SegmentReader};
 use tantivy::merge_policy::MergePolicy;
 use tantivy::query::Query;
 use tantivy::schema::document::ReferenceValueLeaf;
 use tantivy::schema::document::{CompactDocObjectIter, CompactDocValue, ReferenceValue};
-use tantivy::schema::{Field, FieldType, OwnedValue, Value};
-use tantivy::{Directory, Document, Index, IndexWriter, Opstamp, SegmentMeta, SingleSegmentIndexWriter, TantivyDocument, Term};
-use tracing::info;
+use tantivy::schema::{Field, FieldType, IndexRecordOption, OwnedValue, Value};
+use tantivy::{Directory, DocSet, Document, Index, IndexMeta, IndexWriter, Opstamp, SegmentMeta, SingleSegmentIndexWriter, TantivyDocument, Term, TERMINATED};
+use tracing::{info, warn};
 
 use super::SummaSegmentAttributes;
 use crate::configs::core::WriterThreads;
@@ -72,6 +76,7 @@ pub struct SingleIndexWriter {
     pub index_writer: RwLock<SingleSegmentIndexWriter>,
     pub index: Index,
     pub writer_heap_size_bytes: usize,
+    pub pending_deletes: Mutex<Vec<Term>>,
 }
 
 /// Hold same-thread or pooled implementation of `IndexWriter`
@@ -87,6 +92,7 @@ impl IndexWriterImpl {
                 index: index.clone(),
                 index_writer: RwLock::new(SingleSegmentIndexWriter::new(index.clone(), writer_heap_size_bytes)?),
                 writer_heap_size_bytes,
+                pending_deletes: Mutex::new(Vec::new()),
             }),
             WriterThreads::N(writer_threads) => {
                 let index_writer = index.writer_with_num_threads(writer_threads as usize, writer_heap_size_bytes)?;
@@ -98,14 +104,20 @@ impl IndexWriterImpl {
 
     pub fn delete_by_query(&self, query: Box<dyn Query>) -> SummaResult<u64> {
         match self {
-            IndexWriterImpl::SameThread(_) => unimplemented!(),
+            IndexWriterImpl::SameThread(_) => {
+                warn!(action = "delete_by_query", mode = "same_thread", query = ?query, "no-op in same-thread mode");
+                Ok(0)
+            }
             IndexWriterImpl::Threaded(writer) => Ok(writer.delete_query(query)?),
         }
     }
 
     pub fn delete_by_term(&self, term: Term) -> u64 {
         match self {
-            IndexWriterImpl::SameThread(_) => unimplemented!(),
+            IndexWriterImpl::SameThread(writer) => {
+                writer.pending_deletes.lock().expect("poisoned").push(term);
+                0
+            }
             IndexWriterImpl::Threaded(writer) => writer.delete_term(term),
         }
     }
@@ -144,11 +156,23 @@ impl IndexWriterImpl {
             IndexWriterImpl::SameThread(writer) => {
                 let index = writer.index.clone();
                 let writer_heap_size_bytes = writer.writer_heap_size_bytes;
+                let pending_deletes: Vec<Term> = {
+                    let mut deletes = writer.pending_deletes.lock().expect("poisoned");
+                    std::mem::take(&mut *deletes)
+                };
+                // Save pre-existing segment metas before finalize overwrites meta.json
+                let old_segment_metas = index.searchable_segment_metas().unwrap_or_default();
                 let writer = writer.index_writer.get_mut().expect("poisoned");
                 take_mut::take(writer, |writer| {
                     writer.finalize().expect("cannot finalize");
                     SingleSegmentIndexWriter::new(index.clone(), writer_heap_size_bytes).expect("cannot recreate writer")
                 });
+                if !pending_deletes.is_empty() && !old_segment_metas.is_empty() {
+                    apply_pending_deletes(&index, &pending_deletes, &old_segment_metas)?;
+                } else if !old_segment_metas.is_empty() {
+                    // No deletes but we still need to preserve old segments in meta
+                    save_combined_meta(&index, &old_segment_metas)?;
+                }
                 Ok(0)
             }
             IndexWriterImpl::Threaded(writer) => {
@@ -170,6 +194,66 @@ impl IndexWriterImpl {
             }
         }
     }
+}
+
+/// Re-save meta.json to include both old segments and any new one from the index.
+fn save_combined_meta(index: &Index, old_segment_metas: &[SegmentMeta]) -> SummaResult<()> {
+    let meta = index.load_metas()?;
+    let mut all_segments: Vec<SegmentMeta> = old_segment_metas.to_vec();
+    all_segments.extend(meta.segments);
+    let updated_meta = IndexMeta {
+        segments: all_segments,
+        ..meta
+    };
+    let mut buffer = serde_json::to_vec_pretty(&updated_meta)?;
+    writeln!(&mut buffer)?;
+    index.directory().atomic_write(Path::new("meta.json"), &buffer)?;
+    Ok(())
+}
+
+/// Apply buffered delete-by-term operations to pre-existing segments only.
+/// The newly finalized segment is left untouched to avoid deleting just-added documents.
+fn apply_pending_deletes(index: &Index, pending_deletes: &[Term], old_segment_metas: &[SegmentMeta]) -> SummaResult<()> {
+    let mut updated_old_metas = Vec::new();
+
+    for old_meta in old_segment_metas {
+        let mut segment = index.segment(old_meta.clone());
+        let segment_reader = SegmentReader::open(&segment)?;
+        let max_doc = segment_reader.max_doc();
+
+        let mut alive_bitset = BitSet::with_max_value_and_full(max_doc);
+        if let Some(existing) = segment_reader.alive_bitset() {
+            alive_bitset.intersect_update(existing.bitset());
+        }
+
+        let mut has_new_deletes = false;
+        for term in pending_deletes {
+            if let Ok(inverted_index) = segment_reader.inverted_index(term.field()) {
+                if let Some(mut postings) = inverted_index.read_postings(term, IndexRecordOption::Basic)? {
+                    let mut doc_id = postings.doc();
+                    while doc_id != TERMINATED {
+                        alive_bitset.remove(doc_id);
+                        has_new_deletes = true;
+                        doc_id = postings.advance();
+                    }
+                }
+            }
+        }
+
+        if has_new_deletes {
+            let num_alive = alive_bitset.len() as u32;
+            let num_deleted = max_doc - num_alive;
+            segment = segment.with_delete_meta(num_deleted, 1);
+            let mut alive_file = segment.open_write(SegmentComponent::Delete).map_err(tantivy::TantivyError::from)?;
+            write_alive_bitset(&alive_bitset, &mut alive_file)?;
+            alive_file.terminate()?;
+        }
+
+        updated_old_metas.push(segment.meta().clone());
+    }
+
+    // Combine updated old segments with the new segment from finalize
+    save_combined_meta(index, &updated_old_metas)
 }
 
 /// Managing write operations to index
