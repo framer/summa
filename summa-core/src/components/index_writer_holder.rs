@@ -8,7 +8,8 @@ use chrono::{DateTime, Datelike};
 use tantivy_common::BitSet;
 use rand::RngCore;
 use summa_proto::proto;
-use tantivy::directory::TerminatingWrite;
+use tantivy::directory::{RamDirectory, TerminatingWrite};
+use tantivy::indexer::merge_filtered_segments;
 use tantivy::fastfield::write_alive_bitset;
 use tantivy::index::{SegmentComponent, SegmentId, SegmentReader};
 use tantivy::merge_policy::MergePolicy;
@@ -141,8 +142,8 @@ impl IndexWriterImpl {
     }
     pub fn merge_with_attributes(&self, segment_ids: &[SegmentId], segment_attributes: Option<serde_json::Value>) -> SummaResult<Option<SegmentMeta>> {
         match self {
-            IndexWriterImpl::SameThread(_) => {
-                unimplemented!()
+            IndexWriterImpl::SameThread(writer) => {
+                merge_same_thread(&writer.index, segment_ids, segment_attributes)
             }
             IndexWriterImpl::Threaded(writer) => {
                 let target_segment = writer.merge_with_attributes(segment_ids, segment_attributes).wait()?;
@@ -261,6 +262,90 @@ fn apply_pending_deletes(index: &Index, pending_deletes: &[Term], old_segment_me
 
     // Combine updated old segments with the new segment from finalize
     save_combined_meta(index, &updated_old_metas)
+}
+
+/// Perform a single-threaded merge of the given segments.
+///
+/// Merges the specified segments into a temporary RAM directory using tantivy's
+/// `merge_filtered_segments`, copies the resulting segment files back to the
+/// original index directory, and updates meta.json.
+fn merge_same_thread(
+    index: &Index,
+    segment_ids: &[SegmentId],
+    segment_attributes: Option<serde_json::Value>,
+) -> SummaResult<Option<SegmentMeta>> {
+    let all_metas = index.searchable_segment_metas()?;
+    let segment_id_set: HashSet<SegmentId> = segment_ids.iter().copied().collect();
+    let segments_to_merge: Vec<_> = all_metas
+        .iter()
+        .filter(|meta| segment_id_set.contains(&meta.id()))
+        .map(|meta| index.segment(meta.clone()))
+        .collect();
+
+    if segments_to_merge.is_empty() {
+        return Ok(None);
+    }
+
+    let total_docs: u32 = segments_to_merge.iter().map(|s| s.meta().num_docs()).sum();
+    if total_docs == 0 {
+        // All docs deleted; remove the empty segments from meta
+        let mut meta = index.load_metas()?;
+        meta.segments.retain(|s| !segment_id_set.contains(&s.id()));
+        let mut buffer = serde_json::to_vec_pretty(&meta)?;
+        writeln!(&mut buffer)?;
+        index.directory().atomic_write(Path::new("meta.json"), &buffer)?;
+        return Ok(None);
+    }
+
+    info!(action = "merge_same_thread", num_segments = segments_to_merge.len(), total_docs = total_docs);
+
+    // Merge into a temporary RAM directory
+    let non_filter = segments_to_merge.iter().map(|_| None).collect();
+    let merged_index = merge_filtered_segments(
+        &segments_to_merge,
+        index.settings().clone(),
+        non_filter,
+        RamDirectory::default(),
+    )?;
+
+    // Get the single merged segment from the temp index
+    let merged_metas = merged_index.searchable_segment_metas()?;
+    if merged_metas.is_empty() {
+        return Ok(None);
+    }
+    let temp_meta = &merged_metas[0];
+
+    // Copy segment files from temp RAM directory to original directory
+    let src_dir = merged_index.directory();
+    let dst_dir = index.directory();
+    for file_path in temp_meta.list_files() {
+        if src_dir.exists(&file_path).unwrap_or(false) {
+            let data = src_dir
+                .open_read(&file_path)
+                .map_err(tantivy::TantivyError::from)?
+                .read_bytes()?;
+            let mut w = dst_dir
+                .open_write(&file_path)
+                .map_err(tantivy::TantivyError::from)?;
+            w.write_all(data.as_slice())?;
+            w.terminate()?;
+        }
+    }
+
+    // Register the merged segment in the original index
+    let new_meta = index.new_segment_meta(temp_meta.id(), temp_meta.num_docs(), segment_attributes);
+
+    // Update meta.json: keep non-merged segments, add the new one
+    let mut meta = index.load_metas()?;
+    meta.segments.retain(|s| !segment_id_set.contains(&s.id()));
+    meta.segments.push(new_meta.clone());
+    let mut buffer = serde_json::to_vec_pretty(&meta)?;
+    writeln!(&mut buffer)?;
+    index.directory().atomic_write(Path::new("meta.json"), &buffer)?;
+
+    info!(action = "merge_same_thread_done", merged_segment = ?new_meta.id(), num_docs = new_meta.num_docs());
+
+    Ok(Some(new_meta))
 }
 
 /// Managing write operations to index
