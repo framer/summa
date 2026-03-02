@@ -3,14 +3,15 @@ use tokio::sync::mpsc::unbounded_channel;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::console;
 
 #[wasm_bindgen(raw_module = "../src/gate.ts")]
 extern "C" {
     #[wasm_bindgen(catch)]
-    pub async fn request_async(method: String, url: String, headers: JsValue) -> Result<JsValue, JsValue>;
+    pub fn request(method: String, url: String, headers: JsValue) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(catch)]
-    pub async fn verified_request_async(method: String, url: String, headers: JsValue) -> Result<JsValue, JsValue>;
+    pub async fn request_async(method: String, url: String, headers: JsValue) -> Result<JsValue, JsValue>;
 }
 
 #[derive(Clone, Debug)]
@@ -35,24 +36,35 @@ impl ExternalRequest for JsExternalRequest {
     }
 
     fn request(self) -> Result<ExternalResponse, RequestError> {
-        unimplemented!()
+        let headers = serde_wasm_bindgen::to_value(&self.headers).expect("headers are not serializable");
+        let response = request(self.method, self.url, headers);
+        match response {
+            Ok(response) => match serde_wasm_bindgen::from_value(response) {
+                Ok(response) => Ok(response),
+                Err(error) => Err(RequestError::External(format!("{error:?}"))),
+            },
+            Err(error) => Err(RequestError::External(format!("{error:?}"))),
+        }
     }
 
     async fn request_async(self) -> Result<ExternalResponse, RequestError> {
         let (sender, mut receiver) = unbounded_channel();
         spawn_local(async move {
+            let url: JsValue = self.url.clone().into();
+            console::log_2(&"request_async: ".into(), &url);
             let headers = serde_wasm_bindgen::to_value(&self.headers).expect("headers are not serializable");
-            let response = if self.url.starts_with("ipns://") || self.url.starts_with("ipfs://") {
-                verified_request_async(self.method, self.url, headers).await
-            } else {
-                request_async(self.method, self.url, headers).await
-            };
+            let response= request_async(self.method, self.url, headers).await;
             let response = match response {
-                Ok(response) => match serde_wasm_bindgen::from_value(response) {
-                    Ok(response) => Ok(response),
-                    Err(error) => Err(RequestError::External(format!("{error:?}"))),
+                Ok(response) => {
+                    match serde_wasm_bindgen::from_value(response) {
+                        Ok(response) => Ok(response),
+                        Err(error) => Err(RequestError::External(format!("{error:?}"))),   
+                    }
                 },
-                Err(error) => Err(RequestError::External(format!("{error:?}"))),
+                Err(error) => {
+                    console::log_2(&"Is error?".into(), &error);
+                    Err(RequestError::External(format!("{error:?}")))
+                }
             };
             sender.send(response).unwrap_throw();
         });

@@ -17,11 +17,12 @@ path = "crate/lib.rs"
 [dependencies]
 async-trait = { workspace = true }
 console_error_panic_hook = "0.1.7"
+futures = "0.3.14"
 js-sys = "0.3"
 getrandom = { version = "0.2", features = ["js"] }
 parking_lot = { workspace = true }
 prost = { workspace = true }
-serde = { workspace = true }
+serde.workspace = true
 serde-wasm-bindgen = "0.6"
 strfmt = { workspace = true }
 summa-core = { version = "0.25.1", path = "../summa-core", default-features = false }
@@ -36,9 +37,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["console", "DedicatedWorkerGlobalScope", "WorkerOptions", "WorkerType"] }
 zstd-safe = "=7.0.0"
 zstd-sys = "=2.0.9"
+serde_yaml.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1.13.1", default-features = false, features = ["js"] }
-
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-O4", "--enable-bulk-memory", "--enable-mutable-globals"]

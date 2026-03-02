@@ -21,8 +21,8 @@ use crate::js_requests::JsExternalRequest;
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct WrappedIndexRegistry {
-    index_registry: IndexRegistry,
-    core_config: Arc<dyn ConfigProxy<summa_core::configs::core::Config>>,
+    pub(crate) index_registry: IndexRegistry,
+    pub(crate) core_config: Arc<dyn ConfigProxy<summa_core::configs::core::Config>>,
 }
 
 #[wasm_bindgen]

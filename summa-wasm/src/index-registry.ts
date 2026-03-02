@@ -1,7 +1,8 @@
-import init, {setup_logging, WrappedIndexRegistry} from "../pkg";
-import {IndexAttributes, IndexEngineConfig} from "./grpc-web/index_service";
-import {SearchRequest} from "./grpc-web/query";
-import {install_verified_fetch} from "./gate";
+import init, { setup_logging, WrappedIndexRegistry } from "../pkg/summa_wasm";
+import { IndexAttributes, IndexEngineConfig } from "./grpc-web/index_service";
+export type { IndexAttributes, IndexEngineConfig }
+import { SearchRequest } from "./grpc-web/query";
+export type { SearchRequest }
 
 export interface IIndexRegistry {
   add(index_name: string, index_engine_config: IndexEngineConfig): Promise<IndexAttributes>;
@@ -46,12 +47,14 @@ export class IndexRegistry implements IIndexRegistry {
     let actual_options = Object.assign({}, default_options, options);
     console.log('Memory config:', actual_options.memory_config);
     try {
-      await init(init_url);
+      await init({ module_or_path: init_url });
     } catch (e) {
-      await init(init_url + "?force");
+      await init({ module_or_path: init_url + "?force" });
     }
     await setup_logging(actual_options.logging_level!);
+    console.log('Logging!')
     this.registry = new WrappedIndexRegistry();
+    console.log('Registry', this.registry)
   }
 
   async add(index_name: string, index_engine_config: IndexEngineConfig): Promise<IndexAttributes> {
@@ -77,9 +80,5 @@ export class IndexRegistry implements IIndexRegistry {
   }
   async get_index_field_names(index_name: string): Promise<string[]> {
     return await this.registry!.get_index_field_names(index_name);
-  }
-
-  install_verified_fetch(gateways: string[]): void {
-    return install_verified_fetch(gateways)
   }
 }

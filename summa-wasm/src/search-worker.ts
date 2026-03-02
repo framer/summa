@@ -34,7 +34,7 @@ export async function start_worker(module: WebAssembly.Module, memory: WebAssemb
 if ('WorkerGlobalScope' in self &&
     self instanceof WorkerGlobalScope) {
     wait_for_msg_type(self, 'init').then(async (data: any) => {
-      const pkg = await import('../pkg');
+      const pkg = await import('../pkg/summa_wasm');
       await pkg.default(data.module);
       postMessage({ type: 'inited' });
     });

@@ -1,20 +1,20 @@
 import * as Comlink from "comlink";
 import { IndexRegistry, IIndexRegistry, IndexRegistryOptions } from "./index-registry";
 import { IndexAttributes, IndexEngineConfig } from "./grpc-web/index_service";
-import {SearchRequest} from "./grpc-web/query";
+import { SearchRequest } from "./grpc-web/query";
 
 export class RemoteIndexRegistry implements IIndexRegistry {
     init_guard: Promise<void>;
     index_registry: Comlink.Remote<IndexRegistry>;
 
-    constructor(worker_url: URL, wasm_url: URL, options: IndexRegistryOptions, gateways: string[]) {
+    constructor(worker_url: URL, wasm_url: URL, options: IndexRegistryOptions) {
         this.index_registry = Comlink.wrap<IndexRegistry>(
             new Worker(
                 worker_url,
                 { type: "module" }
             )
         );
-        this.init_guard = this.setup(wasm_url, options, gateways);
+        this.init_guard = this.setup(wasm_url, options);
     }
 
     add(index_name: string, index_engine_config: IndexEngineConfig): Promise<IndexAttributes> {
@@ -52,9 +52,7 @@ export class RemoteIndexRegistry implements IIndexRegistry {
     async setup(
         wasm_url: URL,
         options: IndexRegistryOptions,
-        gateways: string[]
     ) {
-        await this.index_registry.install_verified_fetch(gateways)
         return await this.index_registry.setup(
             wasm_url.href,
             options,
